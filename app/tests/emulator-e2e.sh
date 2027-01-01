@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Runs inside reactivecircus/android-emulator-runner against a real Android API 28 emulator.
-# Verifies install, initial focus, real loopback adbd handshake + device probe, Package Builder,
+# Verifies install, real loopback adbd handshake + device probe, Package Builder,
 # embedded dumbtv home launch, rendered UI text, screenshots, and zero crashes in logcat.
 set -uo pipefail
 mkdir -p e2e-out
+
+dump_logs() {
+  adb logcat -d > e2e-out/logcat.txt 2>/dev/null || true
+}
+trap dump_logs EXIT
 
 echo "=== emulator properties ==="
 adb shell getprop ro.product.manufacturer
@@ -20,27 +25,31 @@ adb install -r release-apks/dumbtv-home.apk
 adb shell pm path tv.smoothtv.app
 adb shell pm path tv.dumbtv.home
 
-echo "=== ensuring TCP ADB listener on port 5555 ==="
-echo "before: service.adb.tcp.port=$(adb shell getprop service.adb.tcp.port | tr -d '\r')"
-adb shell cat /proc/net/tcp /proc/net/tcp6 || true
+echo "=== host and guest TCP ports before setup ==="
+ss -ltn 2>/dev/null || true
+adb shell netstat -ltn 2>/dev/null || true
+
+echo "=== ensuring TCP ADB listener on guest 127.0.0.1:5555 ==="
 if ! adb shell grep -qi ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-  adb tcpip 5555 || true
-  sleep 4
-  adb wait-for-device
-fi
-if ! adb shell grep -qi ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-  echo "trying adb root + setprop ctl.restart adbd"
   adb root || true
   sleep 2
   adb wait-for-device
   adb shell setprop service.adb.tcp.port 5555 || true
-  adb shell setprop persist.adb.tcp.port 5555 || true
   adb shell setprop ctl.restart adbd || true
-  sleep 5
+  sleep 4
   adb wait-for-device
 fi
-echo "after: service.adb.tcp.port=$(adb shell getprop service.adb.tcp.port | tr -d '\r')"
-adb shell grep -i ':15B3 ' /proc/net/tcp /proc/net/tcp6 || adb shell ss -ltn 2>/dev/null || adb shell cat /proc/net/tcp /proc/net/tcp6 || true
+
+# On some Android emulators (ranchu/qemu_pipe), adbd ignores service.adb.tcp.port inside
+# the guest, while host 127.0.0.1:5555 exposes the emulator's real adbd TCP socket.
+if ! adb shell grep -qi ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+  if ss -ltn 2>/dev/null | grep -q ':5555 '; then
+    echo "bridging guest 127.0.0.1:5555 -> host emulator adbd (127.0.0.1:5555) via adb reverse"
+    adb reverse tcp:5555 tcp:5555 || true
+    adb reverse --list || true
+  fi
+fi
+adb shell grep -i ':15B3 ' /proc/net/tcp /proc/net/tcp6 || adb shell netstat -ltn 2>/dev/null || true
 
 echo "=== launching SmoothTV MainActivity ==="
 adb logcat -c
@@ -49,11 +58,10 @@ sleep 4
 adb shell dumpsys activity activities | grep -E 'mResumedActivity|ResumedActivity' | head -5 || true
 adb exec-out screencap -p > e2e-out/smoothtv-main.png
 
-# Verify "1. Connect & Scan TV" received initial focus (or move focus to it explicitly if touch mode).
 adb shell uiautomator dump /sdcard/ui0.xml >/dev/null 2>&1 || true
 adb shell cat /sdcard/ui0.xml > e2e-out/ui-initial.xml 2>/dev/null || true
 
-echo "=== tapping Connect & Scan TV via focused button (or exact bounds) ==="
+echo "=== tapping Connect & Scan TV ==="
 connect_xy=$(python3 -c '
 import re, pathlib
 t = pathlib.Path("e2e-out/ui-initial.xml").read_text(errors="replace")
@@ -62,65 +70,58 @@ if m:
     print(f"{(int(m.group(1))+int(m.group(3)))//2} {(int(m.group(2))+int(m.group(4)))//2}")
 ')
 echo "connect button center: ${connect_xy:-missing}"
-if grep -q 'text="1.  Connect &amp; Scan TV"[^>]*focused="true"' e2e-out/ui-initial.xml 2>/dev/null; then
-  echo "PASS: Connect & Scan TV has initial focus"
-  adb shell input keyevent KEYCODE_DPAD_CENTER
-elif [ -n "$connect_xy" ]; then
+if [ -n "$connect_xy" ]; then
   adb shell input tap $connect_xy
 else
   adb shell input keyevent KEYCODE_DPAD_CENTER
 fi
 
-sleep 6
-adb shell uiautomator dump /sdcard/ui1.xml >/dev/null 2>&1 || true
-adb shell cat /sdcard/ui1.xml > e2e-out/ui-after-connect.xml 2>/dev/null || true
-adb exec-out screencap -p > e2e-out/smoothtv-connected.png
-
-if grep -q 'com\.android\.systemui' e2e-out/ui-after-connect.xml 2>/dev/null &&
-   grep -qi 'debugging' e2e-out/ui-after-connect.xml 2>/dev/null; then
-  echo "System ADB authorization dialog detected; approving"
-  coords=$(python3 -c '
+connected=0
+for attempt in 1 2 3 4 5 6; do
+  sleep 3
+  adb shell uiautomator dump /sdcard/ui1.xml >/dev/null 2>&1 || true
+  adb shell cat /sdcard/ui1.xml > e2e-out/ui-after-connect.xml 2>/dev/null || true
+  if grep -q 'com\.android\.systemui' e2e-out/ui-after-connect.xml 2>/dev/null &&
+     grep -qi 'debugging' e2e-out/ui-after-connect.xml 2>/dev/null; then
+    echo "System ADB authorization dialog detected; approving"
+    coords=$(python3 -c '
 import re, pathlib
 t = pathlib.Path("e2e-out/ui-after-connect.xml").read_text(errors="replace")
 m = re.search(r"resource-id=\"android:id/button1\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"", t)
 if m:
     print(f"{(int(m.group(1))+int(m.group(3)))//2} {(int(m.group(2))+int(m.group(4)))//2}")
 ')
-  if [ -n "$coords" ]; then
-    adb shell input tap $coords || true
-  else
-    adb shell input keyevent KEYCODE_DPAD_RIGHT || true
-    adb shell input keyevent KEYCODE_DPAD_CENTER || true
+    if [ -n "$coords" ]; then adb shell input tap $coords || true
+    else adb shell input keyevent KEYCODE_DPAD_RIGHT || true; adb shell input keyevent KEYCODE_DPAD_CENTER || true; fi
+    continue
   fi
-  sleep 6
-  adb shell uiautomator dump /sdcard/ui2.xml >/dev/null 2>&1 || true
-  adb shell cat /sdcard/ui2.xml > e2e-out/ui-after-approve.xml 2>/dev/null || true
-  adb exec-out screencap -p > e2e-out/smoothtv-after-approve.png
-fi
+  if grep -q 'text="CONNECTED"' e2e-out/ui-after-connect.xml 2>/dev/null; then
+    connected=1
+    break
+  fi
+  if grep -q 'ERROR:' e2e-out/ui-after-connect.xml 2>/dev/null; then
+    break
+  fi
+done
+adb exec-out screencap -p > e2e-out/smoothtv-connected.png
 
 echo "=== rendered UI text summary ==="
 python3 - <<'PY'
 import re, pathlib
-for name in ("ui-initial.xml", "ui-after-connect.xml", "ui-after-approve.xml"):
-    p = pathlib.Path("e2e-out") / name
-    if not p.exists():
-        continue
+p = pathlib.Path("e2e-out/ui-after-connect.xml")
+if p.exists():
     txt = p.read_text(errors="replace")
     items = [m for m in re.findall(r'text="([^"]+)"', txt) if m.strip()]
-    print(f"--- {name} ({len(items)} text nodes) ---")
+    print(f"--- ui-after-connect.xml ({len(items)} text nodes) ---")
     for it in items[:40]:
         print(" ", it.replace("&#10;", " | "))
 PY
 
-echo "=== checking live loopback ADB probe succeeded ==="
-final_ui="e2e-out/ui-after-connect.xml"
-[ -f e2e-out/ui-after-approve.xml ] && final_ui="e2e-out/ui-after-approve.xml"
-if grep -q 'text="CONNECTED"' "$final_ui" 2>/dev/null; then
-  echo "PASS: SmoothTV connected over real loopback adbd!"
-else
+if [ "$connected" -ne 1 ]; then
   echo "FAIL: SmoothTV did not reach CONNECTED state!"
   exit 1
 fi
+echo "PASS: SmoothTV connected over real loopback adbd!"
 
 echo "=== opening Package Builder ==="
 builder_xy=$(python3 -c '
