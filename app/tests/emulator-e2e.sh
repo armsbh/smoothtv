@@ -21,12 +21,26 @@ adb shell pm path tv.smoothtv.app
 adb shell pm path tv.dumbtv.home
 
 echo "=== ensuring TCP ADB listener on port 5555 ==="
-if ! adb shell grep -q ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+echo "before: service.adb.tcp.port=$(adb shell getprop service.adb.tcp.port | tr -d '\r')"
+adb shell cat /proc/net/tcp /proc/net/tcp6 || true
+if ! adb shell grep -qi ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
   adb tcpip 5555 || true
-  sleep 3
+  sleep 4
   adb wait-for-device
 fi
-adb shell grep ':15B3 ' /proc/net/tcp /proc/net/tcp6 || echo "note: :15B3 not listed"
+if ! adb shell grep -qi ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+  echo "trying adb root + setprop ctl.restart adbd"
+  adb root || true
+  sleep 2
+  adb wait-for-device
+  adb shell setprop service.adb.tcp.port 5555 || true
+  adb shell setprop persist.adb.tcp.port 5555 || true
+  adb shell setprop ctl.restart adbd || true
+  sleep 5
+  adb wait-for-device
+fi
+echo "after: service.adb.tcp.port=$(adb shell getprop service.adb.tcp.port | tr -d '\r')"
+adb shell grep -i ':15B3 ' /proc/net/tcp /proc/net/tcp6 || adb shell ss -ltn 2>/dev/null || adb shell cat /proc/net/tcp /proc/net/tcp6 || true
 
 echo "=== launching SmoothTV MainActivity ==="
 adb logcat -c
