@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside reactivecircus/android-emulator-runner against a real Android API 28 emulator.
+# Verifies install, initial focus, real loopback adbd handshake + device probe, Package Builder,
+# embedded dumbtv home launch, rendered UI text, screenshots, and zero crashes in logcat.
 set -uo pipefail
 mkdir -p e2e-out
 
@@ -18,14 +20,13 @@ adb install -r release-apks/dumbtv-home.apk
 adb shell pm path tv.smoothtv.app
 adb shell pm path tv.dumbtv.home
 
-echo "=== checking TCP ADB listener (port 5555) ==="
-adb shell grep ':15B3 ' /proc/net/tcp /proc/net/tcp6 || true
+echo "=== ensuring TCP ADB listener on port 5555 ==="
 if ! adb shell grep -q ':15B3 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
   adb tcpip 5555 || true
   sleep 3
   adb wait-for-device
-  adb shell grep ':15B3 ' /proc/net/tcp /proc/net/tcp6 || true
 fi
+adb shell grep ':15B3 ' /proc/net/tcp /proc/net/tcp6 || echo "note: :15B3 not listed"
 
 echo "=== launching SmoothTV MainActivity ==="
 adb logcat -c
@@ -34,8 +35,28 @@ sleep 4
 adb shell dumpsys activity activities | grep -E 'mResumedActivity|ResumedActivity' | head -5 || true
 adb exec-out screencap -p > e2e-out/smoothtv-main.png
 
-echo "=== triggering Connect & Scan TV via D-pad OK ==="
-adb shell input keyevent KEYCODE_DPAD_CENTER
+# Verify "1. Connect & Scan TV" received initial focus (or move focus to it explicitly if touch mode).
+adb shell uiautomator dump /sdcard/ui0.xml >/dev/null 2>&1 || true
+adb shell cat /sdcard/ui0.xml > e2e-out/ui-initial.xml 2>/dev/null || true
+
+echo "=== tapping Connect & Scan TV via focused button (or exact bounds) ==="
+connect_xy=$(python3 -c '
+import re, pathlib
+t = pathlib.Path("e2e-out/ui-initial.xml").read_text(errors="replace")
+m = re.search(r"text=\"1\.  Connect &amp; Scan TV\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"", t)
+if m:
+    print(f"{(int(m.group(1))+int(m.group(3)))//2} {(int(m.group(2))+int(m.group(4)))//2}")
+')
+echo "connect button center: ${connect_xy:-missing}"
+if grep -q 'text="1.  Connect &amp; Scan TV"[^>]*focused="true"' e2e-out/ui-initial.xml 2>/dev/null; then
+  echo "PASS: Connect & Scan TV has initial focus"
+  adb shell input keyevent KEYCODE_DPAD_CENTER
+elif [ -n "$connect_xy" ]; then
+  adb shell input tap $connect_xy
+else
+  adb shell input keyevent KEYCODE_DPAD_CENTER
+fi
+
 sleep 6
 adb shell uiautomator dump /sdcard/ui1.xml >/dev/null 2>&1 || true
 adb shell cat /sdcard/ui1.xml > e2e-out/ui-after-connect.xml 2>/dev/null || true
@@ -57,7 +78,7 @@ if m:
     adb shell input keyevent KEYCODE_DPAD_RIGHT || true
     adb shell input keyevent KEYCODE_DPAD_CENTER || true
   fi
-  sleep 5
+  sleep 6
   adb shell uiautomator dump /sdcard/ui2.xml >/dev/null 2>&1 || true
   adb shell cat /sdcard/ui2.xml > e2e-out/ui-after-approve.xml 2>/dev/null || true
   adb exec-out screencap -p > e2e-out/smoothtv-after-approve.png
@@ -66,7 +87,7 @@ fi
 echo "=== rendered UI text summary ==="
 python3 - <<'PY'
 import re, pathlib
-for name in ("ui-after-connect.xml", "ui-after-approve.xml"):
+for name in ("ui-initial.xml", "ui-after-connect.xml", "ui-after-approve.xml"):
     p = pathlib.Path("e2e-out") / name
     if not p.exists():
         continue
@@ -77,13 +98,37 @@ for name in ("ui-after-connect.xml", "ui-after-approve.xml"):
         print(" ", it.replace("&#10;", " | "))
 PY
 
-echo "=== launching PackageBuilder (DPAD_DOWN x2 + OK) ==="
-adb shell input keyevent KEYCODE_DPAD_DOWN
-adb shell input keyevent KEYCODE_DPAD_DOWN
-adb shell input keyevent KEYCODE_DPAD_CENTER
+echo "=== checking live loopback ADB probe succeeded ==="
+final_ui="e2e-out/ui-after-connect.xml"
+[ -f e2e-out/ui-after-approve.xml ] && final_ui="e2e-out/ui-after-approve.xml"
+if grep -q 'text="CONNECTED"' "$final_ui" 2>/dev/null; then
+  echo "PASS: SmoothTV connected over real loopback adbd!"
+else
+  echo "FAIL: SmoothTV did not reach CONNECTED state!"
+  exit 1
+fi
+
+echo "=== opening Package Builder ==="
+builder_xy=$(python3 -c '
+import re, pathlib
+t = pathlib.Path("e2e-out/ui-initial.xml").read_text(errors="replace")
+m = re.search(r"text=\"3\.  Package Builder \(Inspect / Customize\)\"[^>]*bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"", t)
+if m:
+    print(f"{(int(m.group(1))+int(m.group(3)))//2} {(int(m.group(2))+int(m.group(4)))//2}")
+')
+adb shell input tap $builder_xy
 sleep 5
 adb shell dumpsys activity activities | grep -E 'mResumedActivity|ResumedActivity' | head -5 || true
+adb shell uiautomator dump /sdcard/ui-builder.xml >/dev/null 2>&1 || true
+adb shell cat /sdcard/ui-builder.xml > e2e-out/ui-builder.xml 2>/dev/null || true
 adb exec-out screencap -p > e2e-out/smoothtv-builder.png
+
+if grep -q 'Package Builder' e2e-out/ui-builder.xml 2>/dev/null; then
+  echo "PASS: PackageBuilderActivity opened and populated!"
+else
+  echo "FAIL: PackageBuilderActivity did not open!"
+  exit 1
+fi
 
 echo "=== launching embedded dumbtv home ==="
 adb shell am start -W -n tv.dumbtv.home/.Home

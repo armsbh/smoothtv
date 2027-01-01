@@ -153,6 +153,7 @@ public final class MainActivity extends Activity {
         // Left column (scrollable for 720p TVs).
         ScrollView leftScroll = new ScrollView(this);
         leftScroll.setFillViewport(true);
+        leftScroll.setFocusable(false);
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
 
@@ -280,6 +281,7 @@ public final class MainActivity extends Activity {
                 UiKit.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, UiKit.dp(this, 6)));
 
         consoleScroll = new ScrollView(this);
+        consoleScroll.setFocusable(false);
         consoleText = UiKit.text(this, "", 11, UiKit.MUTED, UiKit.MONO);
         consoleText.setLineSpacing(UiKit.dp(this, 2), 1.0f);
         consoleScroll.addView(consoleText);
@@ -295,8 +297,28 @@ public final class MainActivity extends Activity {
         root.addView(body, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        btnConnect.requestFocus();
+        btnConnect.post(new Runnable() {
+            @Override
+            public void run() {
+                btnConnect.requestFocus();
+            }
+        });
         return root;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (btnConnect != null && !busy) {
+            btnConnect.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (getCurrentFocus() == null || getCurrentFocus() == targetChip) {
+                        btnConnect.requestFocus();
+                    }
+                }
+            });
+        }
     }
 
     private TextView makeToggleRow(LinearLayout parent, final Runnable onToggle) {
