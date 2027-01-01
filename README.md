@@ -73,6 +73,18 @@ no root:
 
 ## Quick start
 
+### Option A: Directly on the TV (SmoothTV APK — no computer needed)
+
+Sideload `smoothtv.apk` (built from [`app/`](app/README.md) or downloaded from this repo's GitHub Actions artifacts) onto your Fire TV or Android TV. It embeds the universal `dumbtv home` launcher APK, bundles the `data/` rules and 70+ device catalog profiles, connects to the TV's own ADB debugging (`127.0.0.1:5555`), lets you customize packages with a TV-remote **Package Builder**, installs `personalDNSfilter`, and keeps a full Undo/Restore snapshot.
+
+1. On the TV, turn on **Developer Options → ADB debugging**.
+2. Open **SmoothTV**, press **Connect & Scan TV**, and approve **Always allow → OK**.
+3. Toggle your preferences (Prime Video, Alexa, Launcher, DNS filter, SmartTube), then press **Build & Apply Cleanup**.
+
+See [app/README.md](app/README.md) for details, permissions (`INTERNET` only), and Fire OS 8 notes.
+
+### Option B: From a computer over ADB
+
 You need a computer with [`adb`](https://developer.android.com/tools/releases/platform-tools)
 and about ten minutes. On the TV, turn on ADB: **Settings → My Fire TV → About**,
 press OK on the device name 7 times, then **Developer Options → ADB debugging**.
